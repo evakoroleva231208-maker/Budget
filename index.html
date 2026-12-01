@@ -153,11 +153,14 @@ td.r,th.r{text-align:right}
 <script>
 /* ---------- Core: state, helpers, storage ---------- */
 const DEFAULT_CATS=[
- ['🍎','Продукты и еда',80],['🧴','Бытовая химия и товары для дома',15],['🚗','Транспорт и бензин',50],
- ['👗','Одежда и обувь',20],['✈️','Путешествия и отдых',25],['🎁','Подарки',15],
- ['🍽️','Кафе и рестораны',40],['💄','Красота и уход',15],['💊','Здоровье и аптека',15],
- ['🏠','Жильё и коммунальные услуги',150],['📱','Подписки и развлечения',15],['📚','Образование',15],
- ['🐾','Домашние животные',15],['📦','Прочее',30]];
+ ['🍎','Продукты и еда',150],['🧴','Бытовая химия и товары для дома',30],['🚗','Транспорт и бензин',60],
+ ['👗','Одежда и обувь',0],['✈️','Путешествия и отдых',0],['🎁','Подарки',0],
+ ['🍽️','Кафе и рестораны',0],['💄','Красота и уход',0],['💊','Здоровье и аптека',0],
+ ['🏠','Жильё и коммунальные услуги',200],['📱','Подписки и развлечения',0],['📚','Образование',0],
+ ['🐾','Домашние животные',0],['📦','Прочее',60]];
+/* категории, которые получают лимиты автоматически из общего бюджета, и платежи раз в месяц */
+const AUTO_IDS=['cat_d00','cat_d01','cat_d02','cat_d09','cat_d13'];
+const MONTHLY_IDS=['cat_d09'];
 const PALETTE=['#BE4A73','#E08FA9','#F6CAD6','#9A3F60','#D97E9C','#C9A0AE','#8E5B6E','#E8A6B8','#B76E8A','#F0B7C6','#7A3550','#D4879F','#A85A78','#EBC1CD','#6E4A58','#CF9AAE'];
 const CURRENCIES={EUR:'€',USD:'$',GBP:'£',RUB:'₽',UAH:'₴',CHF:'CHF',PLN:'zł',CZK:'Kč'};
 const METHODS=['Карта','Наличные','Перевод','Другое'];
@@ -221,43 +224,130 @@ function defDate(){const r=rng(),t=today();return t>=r.start&&t<=r.end?t:r.start
 function fitRef(d){const r=rng();if(d<r.start||d>r.end)S.ref=d}
 
 /* ---------- derived numbers ---------- */
+/* Лимиты категорий:
+   • Месяц — основной лимит категории. 2 недели — свой лимит, если задан, иначе берётся из месяца.
+   • Неделя считается из 2 недель (если заданы) или из месяца: остаток лимита (минус то, что уже потрачено
+     в прошлых неделях, и минус вручную заданные недели) делится на оставшиеся недели.
+   • День так же считается из своей недели: остаток недели делится на оставшиеся дни.
+   • Ручной лимит на конкретную неделю/день — это исключение только для неё; остальные пересчитываются. */
+const isAuto=c=>c.auto!=null?!!c.auto:AUTO_IDS.includes(c.id);
+const isMonthly=c=>c.monthly!=null?!!c.monthly:MONTHLY_IDS.includes(c.id);
+const subMonth=r=>r.type!=='month';
+let MEMO=new Map();
+const memo=(k,f)=>{if(MEMO.has(k))return MEMO.get(k);const v=f();MEMO.set(k,v);return v};
+const r2=n=>Math.round((Number(n)||0)*100)/100;
+function spentIn(id,a,b){if(a>b)return 0;let s=0;for(const t of S.tx)if(t.type==='expense'&&t.catId===id&&t.date>=a&&t.date<=b)s+=Number(t.amount)||0;return s}
+function monthLim(c){return Number(c.limits?.month??c.limit)||0}
+const hasBi=c=>c.limits?.biweek!=null&&c.limits.biweek!=='';
+const ovr=(c,ty,key)=>{const v=c.ovr?.[ty+':'+key];return v==null||v===''?null:Number(v)};
+function parentOf(c,d){
+  if(hasBi(c)){const r=rng(d,'biweek');return {s:r.start,e:r.end,L:Number(c.limits.biweek)||0}}
+  const r=rng(d,'month');return {s:r.start,e:r.end,L:monthLim(c)};
+}
+/* делит лимит L периода [ps,pe] между частями ch (неделями или днями) с учётом уже потраченного */
+/* первый день учёта: самая ранняя запись (до неё трат просто не записывали) */
+function trackStart(){return memo('TS',()=>S.tx.reduce((m,t)=>t.date<m?t.date:m,today()))}
+function allocate(L,ps,pe,ch,id){
+  const T=today(),n=ch.length;
+  const k=T<ps?0:T>pe?n:Math.max(0,ch.findIndex(x=>T>=x.s&&T<=x.e));
+  const rates={},total=diffDays(ps,pe)+1,ts=trackStart();
+  /* сколько ушло до даты d: реальные траты + дни до начала учёта (считаем, что там потрачена обычная доля) */
+  const usedBefore=d=>{const u=ts>d?d:ts,free=u>ps?diffDays(ps,u):0;return spentIn(id,ps,addDays(d,-1))+L*free/total};
+  const rateAt=m=>{if(rates[m]!=null)return rates[m];
+    let rest=L-usedBefore(ch[m].s),w=0;
+    for(let j=m;j<n;j++){if(ch[j].o!=null)rest-=ch[j].o;else w+=ch[j].w}
+    return rates[m]=w>0?Math.max(0,rest)/w:0};
+  const lims=ch.map((x,i)=>x.o!=null?x.o:i<=k?rateAt(i)*x.w:null);
+  if(k<n-1){ /* будущие части: текущая забирает свой лимит или больше, если уже перерасход */
+    const cur=ch[k];let rest=L-usedBefore(cur.s)-Math.max(lims[k],spentIn(id,cur.s,cur.e)),w=0;
+    for(let j=k+1;j<n;j++){if(ch[j].o!=null)rest-=ch[j].o;else w+=ch[j].w}
+    const rate=w>0?Math.max(0,rest)/w:0;
+    for(let j=k+1;j<n;j++)if(lims[j]==null)lims[j]=rate*ch[j].w;
+  }
+  return lims;
+}
+function weekSegs(c,P){
+  return memo('W|'+c.id+'|'+P.s+'|'+P.e,()=>{
+    const ch=[];
+    for(let ws=mondayOf(P.s);ws<=P.e;ws=addDays(ws,7)){
+      const we=addDays(ws,6),s=ws<P.s?P.s:ws,e=we>P.e?P.e:we,w=diffDays(s,e)+1,o=ovr(c,'week',ws);
+      ch.push({ws,s,e,w,o:o!=null?o*w/7:null});
+    }
+    const lim=allocate(P.L,P.s,P.e,ch,c.id);ch.forEach((x,i)=>x.lim=lim[i]);return ch;
+  });
+}
+function weekLimit(c,ws){
+  const o=ovr(c,'week',ws);if(o!=null)return o;
+  let tot=0;const we=addDays(ws,6);
+  for(let d=ws;d<=we;){const P=parentOf(c,d);tot+=weekSegs(c,P).find(x=>x.ws===ws).lim;d=addDays(P.e,1)}
+  return tot;
+}
+function dayLimit(c,d){
+  const o=ovr(c,'day',d);if(o!=null)return o;
+  const P=parentOf(c,d),seg=weekSegs(c,P).find(x=>x.ws===mondayOf(d));
+  const arr=memo('D|'+c.id+'|'+P.s+'|'+seg.s,()=>{
+    const ch=[];for(let x=seg.s;x<=seg.e;x=addDays(x,1))ch.push({s:x,e:x,w:1,o:ovr(c,'day',x)});
+    const lim=allocate(seg.lim,seg.s,seg.e,ch,c.id);return ch.map((x,i)=>({d:x.s,lim:lim[i]}));
+  });
+  return arr.find(x=>x.d===d).lim;
+}
+/* платёж раз в месяц: сколько ещё осталось оплатить в этом месяце к началу периода */
+function monthlyDue(c,r){
+  const t=today(),ref=t<r.start?r.start:t>r.end?r.end:t,ms=ref.slice(0,7)+'-01',from=r.start>ms?r.start:ms;
+  return Math.max(0,monthLim(c)-spentIn(c.id,ms,addDays(from,-1)));
+}
+function isHidden(c,r=rng()){return isMonthly(c)&&subMonth(r)&&monthLim(c)>0&&monthlyDue(c,r)<0.005}
+function visibleCats(r=rng()){return S.cats.filter(c=>!isHidden(c,r))}
+function budgetCats(r=rng()){return subMonth(r)?S.cats.filter(c=>!isMonthly(c)):S.cats}
+function limitFor(c,r=rng()){
+  return memo('L|'+c.id+'|'+r.type+'|'+r.start,()=>{
+    if(r.type==='month')return monthLim(c);
+    if(isMonthly(c))return monthlyDue(c,r);
+    if(r.type==='biweek')return hasBi(c)?Number(c.limits.biweek)||0:convert(monthLim(c),'month','biweek');
+    if(r.type==='week')return weekLimit(c,r.start);
+    return dayLimit(c,r.start);
+  });
+}
+/* v = число или null (вернуть автоматический расчёт) */
+function withPeriodLimit(c,v,r=rng()){
+  const ty=r.type;
+  if(ty==='month')return {...c,limit:v??0,limits:{...(c.limits||{}),month:v??0}};
+  if(ty==='biweek'){const l={...(c.limits||{})};if(v==null)delete l.biweek;else l.biweek=v;return {...c,limits:l}}
+  const o={...(c.ovr||{})},k=ty+':'+r.start;if(v==null)delete o[k];else o[k]=v;return {...c,ovr:o};
+}
 function totalBudget(r=rng()){
   const s=S.settings||{};
   if(r.type==='month')return Number(s.budgets?.[r.start.slice(0,7)]??s.amounts?.month??s.defaultBudget??0);
-  const a=s.amounts?.[r.type];if(a!=null)return Number(a);
-  return convert(s.amounts?.month??s.defaultBudget??0,'month',r.type);
+  if(r.type==='biweek'&&s.amounts?.biweek!=null)return Number(s.amounts.biweek);
+  return planned(r);
 }
-function limitOf(c,type=ptype()){
-  if(c.limits?.[type]!=null)return Number(c.limits[type]);
-  if(type==='month')return Number(c.limit)||0;
-  return convert(c.limit,'month',type);
-}
-function withLimit(c,v,type=ptype()){return {...c,limits:{...(c.limits||{}),[type]:v},limit:type==='month'?v:c.limit}}
 function periodTx(r=rng()){return S.tx.filter(t=>t.date>=r.start&&t.date<=r.end)}
 function periodExp(r=rng()){return periodTx(r).filter(t=>t.type==='expense')}
 function periodInc(r=rng()){return periodTx(r).filter(t=>t.type==='income')}
 const sum=a=>a.reduce((s,t)=>s+(Number(t.amount)||0),0);
 function catSpent(id,r=rng()){return sum(periodExp(r).filter(t=>t.catId===id))}
 function catOf(id){return S.cats.find(c=>c.id===id)}
-function planned(){return S.cats.reduce((s,c)=>s+limitOf(c),0)}
+function planned(r=rng()){return budgetCats(r).reduce((s,c)=>s+limitFor(c,r),0)}
 function stats(r=rng()){
-  const budget=totalBudget(r),spent=sum(periodExp(r)),left=budget-spent,t=today();
+  const exp=periodExp(r).filter(t=>!subMonth(r)||!isMonthly(catOf(t.catId)||{}));
+  const budget=totalBudget(r),spent=sum(exp),left=budget-spent,t=today();
   let daysLeft,elapsed;
   if(t<r.start){daysLeft=r.days;elapsed=0}else if(t>r.end){daysLeft=0;elapsed=r.days}else{daysLeft=diffDays(t,r.end)+1;elapsed=diffDays(r.start,t)+1}
   const perDay=daysLeft>0?Math.max(left,0)/daysLeft:0;
-  return {budget,spent,left,used:pct(spent,budget),planned:planned(),daysLeft,perDay,income:sum(periodInc(r)),dim:r.days,dayNow:elapsed};
+  return {budget,spent,left,used:pct(spent,budget),planned:planned(r),daysLeft,perDay,income:sum(periodInc(r)),dim:r.days,dayNow:elapsed};
 }
 function alerts(){
-  const out=[],st=stats(),P=PERIODS[ptype()];
+  const out=[],r=rng(),st=stats(r),P=PERIODS[r.type];
   if(st.budget>0){
     if(st.spent>st.budget)out.push(['bad',`Общий бюджет на ${P.acc} превышен на ${money(st.spent-st.budget)}.`]);
     else if(st.used>=90)out.push(['bad',`Общий бюджет почти исчерпан: потрачено ${st.used}%, осталось ${money(st.left)}.`]);
     else if(st.used>=70)out.push(['warn',`Потрачено ${st.used}% общего бюджета на ${P.acc}.`]);
   }
   if(st.budget>0&&st.planned>st.budget+0.5)out.push(['warn',`Запланированные лимиты (${money(st.planned)}) больше общего бюджета (${money(st.budget)}).`]);
-  S.cats.forEach(c=>{
-    const lim=limitOf(c),sp=catSpent(c.id),p=pct(sp,lim);if(!(lim>0))return;
-    if(sp>lim)out.push(['bad',`${c.emoji} ${esc(c.name)}: лимит превышен на ${money(sp-lim)}.`]);
+  visibleCats(r).forEach(c=>{
+    const lim=limitFor(c,r),sp=catSpent(c.id,r),p=pct(sp,lim);if(!(lim>0))return;
+    if(sp>lim+0.005)out.push(['bad',`${c.emoji} ${esc(c.name)}: лимит превышен на ${money(sp-lim)}.`]);
+    else if(isMonthly(c))return;
     else if(p>=90)out.push(['bad',`${c.emoji} ${esc(c.name)}: потрачено ${p}% лимита.`]);
     else if(p>=70)out.push(['warn',`${c.emoji} ${esc(c.name)}: потрачено ${p}% лимита.`]);
   });
@@ -265,15 +355,26 @@ function alerts(){
 }
 async function saveBudget(v){
   const s=S.settings,r=rng(),ty=r.type;
-  const patch=ty==='month'?{budgets:{...(s.budgets||{}),[r.start.slice(0,7)]:v},defaultBudget:v}:{amounts:{...(s.amounts||{}),[ty]:v}};
+  if(ty!=='month'&&ty!=='biweek')return;
+  const patch=ty==='month'?{budgets:{...(s.budgets||{}),[r.start.slice(0,7)]:v},defaultBudget:v}:{amounts:{...(s.amounts||{}),biweek:v}};
+  /* авто-категории делят бюджет минус лимиты, вписанные вручную в остальные категории */
+  const pool=budgetCats(r),auto=pool.filter(isAuto);
+  const manual=pool.filter(c=>!isAuto(c)).reduce((a,c)=>a+limitFor(c,r),0);
+  const target=Math.max(0,r2(v-manual));
+  const old=auto.map(c=>limitFor(c,r));
   await saveSettings(patch);
-  /* лимиты категорий пересчитываются так, чтобы вместе они давали новый бюджет */
-  if(!(v>0)||!S.cats.length)return;
-  const old=S.cats.map(c=>limitOf(c,ty)),oldSum=old.reduce((a,x)=>a+x,0);
-  const vals=old.map(x=>oldSum>0?Math.round(x*v/oldSum*100)/100:Math.round(v/S.cats.length*100)/100);
-  const diff=Math.round((v-vals.reduce((a,x)=>a+x,0))*100)/100;
-  if(diff){let k=0;vals.forEach((x,i)=>{if(x>vals[k])k=i});vals[k]=Math.round((vals[k]+diff)*100)/100}
-  for(let i=0;i<S.cats.length;i++){if(vals[i]!==old[i])await saveCat(withLimit(S.cats[i],vals[i],ty))}
+  if(!(v>0)||!auto.length)return;
+  const oldSum=old.reduce((a,x)=>a+x,0),w=oldSum>0?old:auto.map(monthLim),wSum=w.reduce((a,x)=>a+x,0);
+  const vals=w.map(x=>wSum>0?r2(x*target/wSum):r2(target/auto.length));
+  const diff=r2(target-vals.reduce((a,x)=>a+x,0));
+  if(diff){let k=0;vals.forEach((x,i)=>{if(x>vals[k])k=i});vals[k]=r2(vals[k]+diff)}
+  for(let i=0;i<auto.length;i++)await saveCat(withPeriodLimit(auto[i],vals[i],r));
+}
+async function resetBiweek(){
+  const r=rng(),a={...(S.settings.amounts||{})};delete a.biweek;
+  const list=S.cats.filter(hasBi);
+  await saveSettings({amounts:a});
+  for(const c of list)await saveCat(withPeriodLimit(c,null,r));
 }
 function setPeriod(p){S.ref=today();saveSettings({period:p})}
 
@@ -281,7 +382,7 @@ function setPeriod(p){S.ref=today();saveSettings({period:p})}
 async function save(id,data){try{await S.col.doc(id).set(data)}catch(e){toast('Не удалось сохранить: '+(e.message||e.code||'ошибка'))}}
 async function remove(id){try{await S.col.doc(id).delete()}catch(e){toast('Не удалось удалить')}}
 const saveSettings=patch=>save('settings',{...S.settings,...patch,kind:'settings'});
-const saveCat=c=>save(c.id,{kind:'cat',name:c.name,emoji:c.emoji,limit:Number(c.limit)||0,color:c.color,order:c.order??0,limits:c.limits||{}});
+const saveCat=c=>save(c.id,{kind:'cat',name:c.name,emoji:c.emoji,limit:Number(c.limit)||0,color:c.color,order:c.order??0,limits:c.limits||{},ovr:c.ovr||{},auto:isAuto(c),monthly:isMonthly(c)});
 const saveTx=t=>save(t.id,{kind:'tx',type:t.type,amount:Number(t.amount)||0,catId:t.catId||'',date:t.date,title:t.title||'',method:t.method||'',source:t.source||''});
 const saveGoal=g=>save(g.id,{kind:'goal',name:g.name,target:Number(g.target)||0,saved:Number(g.saved)||0});
 
@@ -289,13 +390,15 @@ async function seed(){
   const now=curYM();
   await save('settings',{kind:'settings',currency:'EUR',defaultBudget:500,budgets:{[now]:500},period:'month',seeded:true});
   for(let i=0;i<DEFAULT_CATS.length;i++){const[e,n,l]=DEFAULT_CATS[i];
-    await save('cat_d'+String(i).padStart(2,'0'),{kind:'cat',name:n,emoji:e,limit:l,color:PALETTE[i%PALETTE.length],order:i});}
+    const id='cat_d'+String(i).padStart(2,'0');
+    await save(id,{kind:'cat',name:n,emoji:e,limit:l,color:PALETTE[i%PALETTE.length],order:i,auto:AUTO_IDS.includes(id),monthly:MONTHLY_IDS.includes(id)});}
 }
 function ingest(snap){
   const cats=[],tx=[],goals=[];let settings=null;
   snap.docs.forEach(d=>{const v=d.data();if(!v)return;const o={...v,id:d.id};
     if(v.kind==='settings')settings=o;else if(v.kind==='cat')cats.push(o);else if(v.kind==='tx')tx.push(o);else if(v.kind==='goal')goals.push(o)});
   cats.sort((a,b)=>(a.order??0)-(b.order??0));
+  MEMO=new Map();
   S.settings=settings;S.cats=cats;S.tx=tx;S.goals=goals;
 }
 
@@ -331,13 +434,14 @@ function periodPicker(){
   }else jump=`<input id="refDate" type="date" value="${ref}" style="width:auto" aria-label="Перейти к дате">`;
   return `<div class="tools" style="justify-content:flex-end">${seg}<div class="tools"><button class="btn sm" data-act="ym-prev" aria-label="Предыдущий период">‹</button>${jump}<button class="btn sm" data-act="ym-next" aria-label="Следующий период">›</button></div></div>`;
 }
-function catBlock(c,opts={}){
-  const lim=limitOf(c),sp=catSpent(c.id),p=pct(sp,lim),lv=lim>0?level(p):'ok',left=lim-sp;
+function catBlock(c,opts={},r=rng()){
+  const lim=limitFor(c,r),sp=catSpent(c.id,r),p=pct(sp,lim),left=lim-sp,mon=isMonthly(c)&&subMonth(r);
+  const lv=!(lim>0)?'ok':mon?(sp>lim+0.005?'bad':'ok'):level(p);
   return `<div class="cat"><div class="h"><div class="em">${esc(c.emoji)}</div><div class="nm">${esc(c.name)}</div>
     <div class="pct num" style="color:var(--${lv==='ok'?'ok':lv==='warn'?'warn':'bad'})">${lim>0?p+'%':'—'}</div>
     ${opts.edit?`<button class="ibtn" data-act="cat-edit" data-id="${c.id}" aria-label="Изменить категорию">✏️</button>`:''}</div>
     <div class="meter ${lv}"><i style="width:${Math.min(p,100)}%"></i></div>
-    <div class="f num"><span>Лимит: ${lim>0?money0(lim):'не задан'}</span><span>Потрачено: ${money0(sp)}</span>
+    <div class="f num"><span>${mon?'Осталось оплатить в этом месяце':'Лимит'}: ${lim>0?money0(lim):'не задан'}</span><span>Потрачено: ${money0(sp)}</span>
     <span>${left>=0?'Осталось: '+money0(left):'Перерасход: '+money0(-left)}</span></div></div>`;
 }
 function alertsBlock(){
@@ -371,14 +475,14 @@ function vDash(){
   <div style="margin-top:20px">${alertsBlock()}</div>
   <div class="grid" style="margin-top:20px">
     <div class="card stat"><div class="lbl">Общий бюджет</div><div class="val num">${money0(st.budget)}</div><div class="sub">${periodLabel()}</div></div>
-    <div class="card stat"><div class="lbl">Потрачено</div><div class="val num">${money0(st.spent)}</div><div class="sub">${periodExp().length} расходов</div></div>
+    <div class="card stat"><div class="lbl">Потрачено</div><div class="val num">${money0(st.spent)}</div><div class="sub">${periodExp().length} расходов${subMonth(rng())&&S.cats.some(isMonthly)?' · без платежей раз в месяц':''}</div></div>
     <div class="card stat"><div class="lbl">Остаток</div><div class="val num" style="color:var(--${st.left<0?'bad':'ok'})">${money0(st.left)}</div><div class="sub">${st.used}% бюджета использовано</div></div>
     <div class="card stat"><div class="lbl">Запланировано (лимиты)</div><div class="val num">${money0(st.planned)}</div><div class="sub">${st.planned>st.budget+0.5&&st.budget>0?'больше бюджета':'сумма лимитов категорий'}</div></div>
     <div class="card stat"><div class="lbl">Можно тратить в день</div><div class="val num">${st.daysLeft>0?money0(st.perDay):'—'}</div><div class="sub">${st.daysLeft>0?'осталось дней: '+st.daysLeft:'период закончился'}</div></div>
     <div class="card stat"><div class="lbl">Доходы периода</div><div class="val num" style="color:var(--ok)">${money0(st.income)}</div><div class="sub">баланс: ${money0(st.income-st.spent)}</div></div>
   </div>
   <div class="grid2" style="margin-top:20px">
-    <div class="card"><h2>Категории</h2><div class="cats">${S.cats.filter(c=>limitOf(c)>0||catSpent(c.id)>0).slice(0,8).map(c=>catBlock(c)).join('')||'<div class="empty">Добавьте лимиты в разделе «Планирование».</div>'}</div></div>
+    <div class="card"><h2>Категории</h2><div class="cats">${visibleCats().filter(c=>limitFor(c)>0||catSpent(c.id)>0).slice(0,8).map(c=>catBlock(c)).join('')||'<div class="empty">Добавьте лимиты в разделе «Планирование».</div>'}</div></div>
     <div style="display:flex;flex-direction:column;gap:20px;min-width:0">
       <div class="card"><h2>Самые дорогие категории</h2>${top.length?top.map(x=>`<div style="display:flex;gap:10px;padding:8px 0;border-bottom:1px solid var(--line)"><span>${esc(x.c.emoji)}</span><span style="flex:1;min-width:0;overflow-wrap:anywhere">${esc(x.c.name)}</span><b class="num">${money0(x.s)}</b></div>`).join(''):'<div class="empty">Пока нет расходов за этот месяц.</div>'}</div>
       <div class="card"><h2>Последние операции</h2>${recent.length?`<div class="tablewrap"><table><tbody>${recent.map(t=>txRow(t)).join('')}</tbody></table></div>`:'<div class="empty">Нажмите «Добавить расход», чтобы записать первую трату.</div>'}</div>
@@ -387,23 +491,41 @@ function vDash(){
 
 /* ---------- Planning ---------- */
 function vPlan(){
-  const r=rng(),ty=r.type,P=PERIODS[ty],st=stats(r),over=st.planned-st.budget;
-  return `<div class="view">
-  <div class="top"><div><h1>Планирование</h1><div style="color:var(--muted)">${periodLabel(r)}</div></div>${periodPicker()}</div>
-  <div class="card" style="margin-top:20px"><h2>Общий бюджет на ${P.acc}</h2>
-    <p style="margin:-6px 0 14px;color:var(--muted);font-size:13.5px">Выберите период сверху: день, неделя, 2 недели или месяц. Бюджет и лимиты категорий задаются отдельно для каждого периода. Когда вы сохраняете сумму, лимиты категорий пересчитываются пропорционально, чтобы вместе они давали эту сумму.</p>
+  const r=rng(),ty=r.type,P=PERIODS[ty],st=stats(r),over=st.planned-st.budget,big=ty==='month'||ty==='biweek';
+  const vis=visibleCats(r),paid=S.cats.filter(c=>isHidden(c,r));
+  const note='font-size:13px;color:var(--muted)';
+  const budgetCard=big?`<div class="card" style="margin-top:20px"><h2>Общий бюджет на ${P.acc}</h2>
+    <p style="margin:-6px 0 14px;color:var(--muted);font-size:13.5px">Когда вы сохраняете сумму, она делится между категориями с отметкой «авто» (еда, транспорт, жильё, бытовое, прочее) — за вычетом лимитов, которые вы вписали вручную в остальные категории.${ty==='month'?' Лимиты на 2 недели (если не заданы свои), неделю и день считаются отсюда автоматически.':' Если лимит категории на 2 недели не задан, он берётся из месяца. Неделя и день считаются из лимитов на 2 недели.'}${ty==='biweek'?' Платежи раз в месяц (жильё) сюда не входят.':''}</p>
     <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">
       <label style="flex:1;min-width:160px">Сумма на ${P.acc}, ${esc(cur())}<input id="inBudget" type="number" min="0" step="0.01" value="${st.budget||''}" placeholder="например 500"></label>
       <button class="btn pri" data-act="budget-save">Сохранить</button></div>
-    ${ty==='biweek'?`<label style="margin-top:14px;max-width:320px">Первый день двухнедельного периода<input id="inAnchor" type="date" value="${S.settings.anchor||ANCHOR_DEFAULT}"></label>`:''}
+    ${ty==='biweek'?`<label style="margin-top:14px;max-width:320px">Первый день двухнедельного периода<input id="inAnchor" type="date" value="${S.settings.anchor||ANCHOR_DEFAULT}"></label>
+      ${S.settings.amounts?.biweek!=null||S.cats.some(hasBi)?`<button class="btn sm" data-act="bi-reset" style="margin-top:12px">↺ Считать 2 недели из месяца</button>`:''}`:''}
     <div style="margin-top:14px;display:grid;gap:6px" class="num">
       <div style="display:flex;justify-content:space-between"><span style="color:var(--muted)">Сумма лимитов категорий</span><b>${money0(st.planned)}</b></div>
       <div style="display:flex;justify-content:space-between"><span style="color:var(--muted)">${over>0.5?'Лимиты больше бюджета на':'Не распределено'}</span><b style="color:var(--${over>0.5?'bad':'ok'})">${money0(Math.abs(over))}</b></div></div>
     ${over>0.5&&st.budget>0?`<div class="alert warn" style="margin-top:12px"><span>⚠️</span><span>Запланированные расходы превышают общий бюджет. Уменьшите лимиты или увеличьте бюджет.</span></div>`:''}
-  </div>
+  </div>`:`<div class="card" style="margin-top:20px"><h2>Бюджет на ${P.acc}</h2>
+    <div class="stat"><div class="val num">${money0(st.budget)}</div><div class="sub">сумма лимитов категорий${S.cats.some(isMonthly)?', без платежей раз в месяц':''}</div></div>
+    <p style="margin:12px 0 0;${note};font-size:13.5px">${ty==='week'
+      ?'Лимиты на неделю считаются сами: из лимита на 2 недели (если задан) или на месяц вычитается то, что уже потрачено в прошлых неделях, и остаток делится на оставшиеся недели. Можно вписать свой лимит на эту неделю — следующие недели пересчитаются.'
+      :'Лимиты на день считаются сами: из лимита недели вычитается то, что уже потрачено в прошлые дни недели, и остаток делится на оставшиеся дни. Можно вписать свой лимит на этот день — следующие дни недели пересчитаются.'}</p></div>`;
+  const row=c=>{
+    const lim=limitFor(c,r);
+    if(subMonth(r)&&isMonthly(c))return `<div style="${note};margin-top:6px">Платёж раз в месяц: сумма задаётся в периоде «Месяц». После оплаты категория скроется до следующего месяца.</div>`;
+    let val='',ph='0',tag='';
+    if(ty==='month'){val=lim||'';tag=`<span class="pill">${isAuto(c)?'авто':'вручную'}</span>`}
+    else if(ty==='biweek'){if(hasBi(c)){val=c.limits.biweek;tag=`<button class="btn sm" data-act="lim-reset" data-id="${c.id}">↺ из месяца</button>`}else ph='из месяца: '+r2(lim)}
+    else{const o=ovr(c,ty,r.start);if(o!=null){val=o;tag=`<button class="btn sm" data-act="lim-reset" data-id="${c.id}">↺ авто</button>`}else ph='авто: '+r2(lim)}
+    return `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px"><label style="flex:1;min-width:180px;flex-direction:row;align-items:center;gap:8px">Лимит<input class="limit-in" data-id="${c.id}" type="number" min="0" step="0.01" value="${esc(val)}" placeholder="${esc(ph)}" style="padding:7px 10px"></label>${tag}${big&&st.budget>0?`<span class="num" style="${note}">${pct(lim,st.budget)}% бюджета</span>`:''}</div>`;
+  };
+  return `<div class="view">
+  <div class="top"><div><h1>Планирование</h1><div style="color:var(--muted)">${periodLabel(r)}</div></div>${periodPicker()}</div>
+  ${budgetCard}
   <div style="margin:20px 0">${alertsBlock()}</div>
   <div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px"><h2 style="margin:0">Лимиты на ${P.acc} по категориям</h2><button class="btn pri sm" data-act="cat-new">+ Своя категория</button></div>
-    <div class="cats">${S.cats.map(c=>{const lim=limitOf(c);return `<div>${catBlock(c,{edit:true})}<div style="display:flex;gap:8px;align-items:center;margin-top:6px"><label style="flex:1;flex-direction:row;align-items:center;gap:8px">Лимит<input class="limit-in" data-id="${c.id}" type="number" min="0" step="0.01" value="${lim||''}" placeholder="0" style="padding:7px 10px"></label>${st.budget>0?`<span class="num" style="color:var(--muted);font-size:13px">${pct(lim,st.budget)}% бюджета</span>`:''}</div></div>`}).join('')||'<div class="empty">Нет категорий.</div>'}</div></div></div>`;
+    <div class="cats">${vis.map(c=>`<div>${catBlock(c,{edit:true},r)}${row(c)}</div>`).join('')||'<div class="empty">Нет категорий.</div>'}</div>
+    ${paid.length?`<div style="${note};margin-top:14px">✓ Уже оплачено в этом месяце и скрыто до следующего: ${paid.map(c=>esc(c.emoji+' '+c.name)).join(', ')}</div>`:''}</div></div>`;
 }
 
 /* ---------- History ---------- */
@@ -548,13 +670,26 @@ function incomeModal(t){
 function delTx(t){confirmBox('Удалить запись?',`«${t.title||t.source||catOf(t.catId)?.name||'Запись'}» на ${money(t.amount)} будет удалена безвозвратно.`,'Удалить',async()=>{await remove(t.id);toast('Запись удалена')})}
 
 function catModal(c){
-  const edit=!!c,d=c||{name:'',emoji:'🏷️',limit:''};
+  const edit=!!c,d=c||{name:'',emoji:'🏷️',limit:''},r=rng(),ty=r.type;
+  /* какой лимит редактируется в этом окне */
+  const mode=ty==='month'||(c&&isMonthly(c))||(!c&&ty!=='biweek')?'month':ty;
+  const mr=mode==='month'?rng(r.start,'month'):r;
+  let val='',ph='0';
+  if(c){if(mode==='month')val=monthLim(c)||'';
+    else if(mode==='biweek'){if(hasBi(c))val=c.limits.biweek;else ph='из месяца: '+r2(limitFor(c,r))}
+    else{const o=ovr(c,ty,r.start);if(o!=null)val=o;else ph='авто: '+r2(limitFor(c,r))}}
+  const chk='flex-direction:row;align-items:center;gap:10px;color:var(--fg)';
   openModal(edit?'Изменить категорию':'Новая категория',`<div class="form">
     <label>Иконка (эмодзи)<input name="emoji" type="text" maxlength="4" required value="${esc(d.emoji)}"></label>
-    <label>Лимит на ${PERIODS[ptype()].acc}, ${esc(cur())}<input name="limit" type="number" min="0" step="0.01" value="${c?limitOf(c)||'':''}" placeholder="0"></label>
-    <label class="full">Название<input name="name" type="text" maxlength="60" required value="${esc(d.name)}" placeholder="Например, Хобби"></label></div>
+    <label>Лимит на ${PERIODS[mode].acc}, ${esc(cur())}${mode!=='month'?' (пусто = авто)':''}<input name="limit" type="number" min="0" step="0.01" value="${esc(val)}" placeholder="${esc(ph)}"></label>
+    <label class="full">Название<input name="name" type="text" maxlength="60" required value="${esc(d.name)}" placeholder="Например, Хобби"></label>
+    <label class="full" style="${chk}"><input type="checkbox" name="auto" style="width:auto" ${c&&isAuto(c)?'checked':''}> Авто: получает лимит из общего бюджета</label>
+    <label class="full" style="${chk}"><input type="checkbox" name="monthly" style="width:auto" ${c&&isMonthly(c)?'checked':''}> Платёж раз в месяц: после оплаты скрывать до следующего месяца</label></div>
     ${edit?'<p style="color:var(--muted);font-size:13px;margin:12px 0 0">Если удалить категорию, её расходы останутся в истории без категории.</p>':''}`,
-    async f=>{const n=S.cats.length,v=Number(f.limit)||0,ty=ptype();const base=c?{...c}:{limits:{},limit:ty==='month'?v:convert(v,ty,'month')};await saveCat({...withLimit(base,v,ty),id:c?.id||uid('cat'),name:f.name.trim(),emoji:f.emoji.trim()||'🏷️',color:c?.color||PALETTE[n%PALETTE.length],order:c?.order??n});toast('Категория сохранена')},
+    async f=>{const n=S.cats.length,raw=String(f.limit??'').trim(),v=raw===''?(mode==='month'?0:null):Number(raw);
+      if(v!=null&&!(v>=0)){toast('Введите лимит 0 или больше');return false}
+      const base=c?{...c}:{limits:{},ovr:{},limit:0};
+      await saveCat({...withPeriodLimit(base,v,mr),id:c?.id||uid('cat'),name:f.name.trim(),emoji:f.emoji.trim()||'🏷️',color:c?.color||PALETTE[n%PALETTE.length],order:c?.order??n,auto:!!f.auto,monthly:!!f.monthly});toast('Категория сохранена')},
     edit?{danger:true,onDanger:()=>confirmBox('Удалить категорию?',`Категория «${c.name}» будет удалена. Её расходы останутся в истории.`,'Удалить',async()=>{await remove(c.id);toast('Категория удалена')})}:{});
 }
 function goalModal(g){
@@ -589,6 +724,7 @@ const VIEWS={dash:vDash,plan:vPlan,stats:vStats,income:vIncome,hist:vHist};
 function splash(title,text){return `<div class="splash"><div class="card"><div class="logo" style="margin:0 auto 14px">₿</div><h1 style="font-size:26px;margin-bottom:8px">${esc(title)}</h1><p style="color:var(--muted);margin:0">${text}</p></div></div>`}
 
 function render(keepFocus){
+  MEMO=new Map();
   const root=$('#root');let fid=null,caret=null;
   if(keepFocus&&document.activeElement?.id){fid=document.activeElement.id;caret=document.activeElement.selectionStart}
   if(S.status==='loading'){root.innerHTML=splash('My Budget','Загружаем ваш бюджет…');return}
@@ -624,6 +760,8 @@ document.addEventListener('click',e=>{
     case 'tx-del':{const t=tx();if(t)delTx(t);break}
     case 'cat-new':catModal();break;
     case 'cat-edit':catModal(catOf(id));break;
+    case 'lim-reset':{const c=catOf(id);if(c)saveCat(withPeriodLimit(c,null,rng())).then(()=>toast('Лимит снова считается автоматически'));break}
+    case 'bi-reset':resetBiweek().then(()=>toast('2 недели снова считаются из месяца'));break;
     case 'goal-new':goalModal();break;
     case 'goal-edit':goalModal(goal());break;
     case 'goal-add':goalAddModal(goal());break;
@@ -643,7 +781,9 @@ document.addEventListener('change',e=>{
   if(t.id==='fType'){S.filters.type=t.value;render();return}
   if(t.id==='fFrom'){S.filters.from=t.value;render();return}
   if(t.id==='fTo'){S.filters.to=t.value;render();return}
-  if(t.classList.contains('limit-in')){const c=catOf(t.dataset.id);if(c)saveCat(withLimit(c,Number(t.value)||0))}
+  if(t.classList.contains('limit-in')){const c=catOf(t.dataset.id),r=rng();if(!c)return;
+    const raw=t.value.trim(),v=raw===''?(r.type==='month'?0:null):Number(raw);
+    if(v!=null&&!(v>=0))return;saveCat(withPeriodLimit(c,v,r))}
 });
 document.addEventListener('input',e=>{if(e.target.id==='fQ'){S.filters.q=e.target.value;render(true)}});
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal()});
